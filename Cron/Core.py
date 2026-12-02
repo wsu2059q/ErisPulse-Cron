@@ -43,7 +43,7 @@ class Main(BaseModule):
         info = dict(
             name="Cron",
             description="定时任务调度：一次性 / 间隔 / Cron 表达式，支持 shell / python / http / message 触发动作",
-            version="2.0.0",
+            version="2.1.0",
             group="工具",
             tags=["cron", "scheduler", "timer"],
             services=[
@@ -58,6 +58,7 @@ class Main(BaseModule):
                 {"name": "trigger_now", "description": "立即触发一次指定任务"},
                 {"name": "delete_task", "description": "删除定时任务记录"},
                 {"name": "cleanup", "description": "清理已完成任务记录，默认保留最近 7 天"},
+                {"name": "list_runs", "description": "列出执行记录（可按 task_id 过滤），每条含触发方式、耗时、成败与各 handler 上报的详情"},
             ],
         )
         if ModuleMeta is None:
@@ -361,6 +362,31 @@ class Main(BaseModule):
             task_id=task_id,
         )
 
+    async def list_runs(self, task_id: Optional[str] = None, limit: int = 100) -> List[dict]:
+        """列出执行记录（纯异步：需在事件循环内 await）"""
+        self._ensure_initialized()
+        return await self._store.list_runs(task_id=task_id, limit=limit)
+
+    async def last_run_map(self) -> Dict[str, dict]:
+        """每个任务最近一次已结束的执行：{task_id: run}"""
+        self._ensure_initialized()
+        return await self._store.last_run_map()
+
+    async def clear_runs(self, task_id: Optional[str] = None) -> None:
+        """清空执行记录（不传 task_id 为全部）"""
+        self._ensure_initialized()
+        await self._store.clear_runs(task_id)
+
+    def on_run_finished(self, listener) -> object:
+        """订阅执行记录（每次任务执行落记录后回调，参数为 run 记录）"""
+        self._ensure_initialized()
+        self._scheduler.register_run_listener(listener)
+        return listener
+
+    def off_run_finished(self, listener):
+        if self._scheduler:
+            self._scheduler.unregister_run_listener(listener)
+
     def on_trigger(self, handler: TriggerHandler) -> TriggerHandler:
         self._ensure_initialized()
         self._scheduler.register_handler(handler)
@@ -441,27 +467,41 @@ class Main(BaseModule):
                 return
 
             task_id = trigger_info.get("task_id", "?")
+            results = trigger_info.setdefault("results", [])
+
+            def report(status: str, error=None, output=None):
+                item = {"handler": "builtin:" + str(action), "status": status}
+                if error:
+                    item["error"] = str(error)[:500]
+                if output:
+                    item["output"] = str(output)[:500]
+                results.append(item)
+
             try:
                 if action == "shell":
-                    await self._action_shell(cb, task_id)
+                    await self._action_shell(cb, task_id, report)
                 elif action == "python":
-                    await self._action_python(cb, task_id)
+                    await self._action_python(cb, task_id, report)
                 elif action == "http":
-                    await self._action_http(cb, task_id)
+                    await self._action_http(cb, task_id, report)
                 elif action == "message":
-                    await self._action_message(cb, task_id)
+                    await self._action_message(cb, task_id, report)
                 else:
                     self.logger.warning(f"Unknown builtin action '{action}' for task {task_id}")
+                    report("failed", f"unknown action: {action}")
             except Exception as e:
                 self.logger.error(f"Builtin action '{action}' failed for task {task_id}: {e}")
+                report("failed", e)
 
         self._builtin_handler = _builtin_handler
         self.on_trigger(_builtin_handler)
 
-    async def _action_shell(self, data: dict, task_id: str):
+    async def _action_shell(self, data: dict, task_id: str, report=None):
         command = data.get("command", "")
         if not command:
+            if report: report("failed", "command is empty")
             return
+        proc = None
         try:
             proc = await asyncio.create_subprocess_shell(
                 command,
@@ -469,22 +509,30 @@ class Main(BaseModule):
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
-            self.logger.info(
-                f"[shell] task={task_id[:8]} exit={proc.returncode} "
-                f"stdout={stdout[:200].decode(errors='replace')}"
-            )
+            out = stdout[:200].decode(errors="replace")
+            self.logger.info(f"[shell] task={task_id[:8]} exit={proc.returncode} stdout={out}")
             if proc.returncode != 0:
-                self.logger.warning(
-                    f"[shell] task={task_id[:8]} stderr={stderr[:200].decode(errors='replace')}"
-                )
+                err = stderr[:200].decode(errors="replace")
+                self.logger.warning(f"[shell] task={task_id[:8]} stderr={err}")
+                if report: report("failed", f"exit code {proc.returncode}", err or out)
+            elif report:
+                report("success", None, out)
         except asyncio.TimeoutError:
             self.logger.error(f"[shell] task={task_id[:8]} timed out (300s)")
+            if proc and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if report: report("failed", "timed out (300s)")
         except Exception as e:
             self.logger.error(f"[shell] task={task_id[:8]} error: {e}")
+            if report: report("failed", e)
 
-    async def _action_python(self, data: dict, task_id: str):
+    async def _action_python(self, data: dict, task_id: str, report=None):
         code = data.get("code", "")
         if not code:
+            if report: report("failed", "code is empty")
             return
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
@@ -502,17 +550,20 @@ class Main(BaseModule):
             out = stdout_buf.getvalue()
             if out:
                 self.logger.info(f"[python] task={task_id[:8]} output: {out[:300]}")
+            if report: report("success", None, out[:300])
         except Exception as e:
             err = stderr_buf.getvalue()
             self.logger.error(f"[python] task={task_id[:8]} error: {e} {err[:200]}")
+            if report: report("failed", e, err[:200])
 
-    async def _action_http(self, data: dict, task_id: str):
+    async def _action_http(self, data: dict, task_id: str, report=None):
         url = data.get("url", "")
         method = data.get("method", "GET").upper()
         headers = data.get("headers", {})
         body = data.get("body")
 
         if not url:
+            if report: report("failed", "url is empty")
             return
 
         try:
@@ -533,26 +584,32 @@ class Main(BaseModule):
             status = resp.getcode()
             resp_data = resp.read(1024)
             self.logger.info(f"[http] task={task_id[:8]} {method} {url} -> {status}")
+            if report: report("success", None, f"HTTP {status} " + resp_data[:200].decode(errors="replace"))
         except Exception as e:
             self.logger.error(f"[http] task={task_id[:8]} {method} {url} error: {e}")
+            if report: report("failed", e)
 
-    async def _action_message(self, data: dict, task_id: str):
+    async def _action_message(self, data: dict, task_id: str, report=None):
         platform = data.get("platform", "")
         session_type = data.get("session_type", "user")
         target_id = data.get("target_id", "")
         message = data.get("message", "")
 
         if not platform or not target_id or not message:
+            if report: report("failed", "platform / target_id / message is incomplete")
             return
 
         try:
             adapter = self.sdk.adapter.get(platform)
             if adapter is None:
                 self.logger.error(f"[message] task={task_id[:8]} adapter '{platform}' not found")
+                if report: report("failed", f"adapter '{platform}' not found")
                 return
             await adapter.Send.To(session_type, str(target_id)).Text(str(message))
             self.logger.info(
                 f"[message] task={task_id[:8]} sent to {platform}/{session_type}/{target_id}"
             )
+            if report: report("success")
         except Exception as e:
             self.logger.error(f"[message] task={task_id[:8]} error: {e}")
+            if report: report("failed", e)

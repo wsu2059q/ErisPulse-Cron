@@ -45,6 +45,7 @@ _TASK_LIST_HTML = '''
         <button class="btn cron-filter-btn" data-filter="cancelled" onclick="CronList.filter('cancelled')">已取消</button>
     </div>
     <div class="cron-toolbar-actions">
+        <button class="btn btn-secondary" onclick="CronHistory.open()">执行记录</button>
         <button class="btn btn-secondary" onclick="CronList.refresh()">刷新</button>
         <button class="btn btn-danger" onclick="CronList.cleanup()">清理已完成</button>
     </div>
@@ -61,7 +62,7 @@ _TASK_LIST_HTML = '''
                     <th>标签</th>
                     <th>动作</th>
                     <th>下次执行</th>
-                    <th>运行</th>
+                    <th>运行 / 最近结果</th>
                     <th>来源</th>
                     <th>操作</th>
                 </tr>
@@ -74,6 +75,19 @@ _TASK_LIST_HTML = '''
 </div>
 
 <div id="cron-toast" class="cron-toast" style="display:none"></div>
+
+<div id="cron-hist" class="cron-hist" style="display:none">
+    <div class="cron-hist-box">
+        <div class="cron-hist-head">
+            <span id="cron-hist-title">执行记录</span>
+            <span class="cron-actions">
+                <button class="cron-act-btn danger" id="cron-hist-clear" title="清空记录">&#128465;</button>
+                <button class="cron-act-btn" id="cron-hist-close" title="关闭">&#10005;</button>
+            </span>
+        </div>
+        <div class="cron-hist-body" id="cron-hist-body"></div>
+    </div>
+</div>
 '''
 
 _TASK_LIST_CSS = '''
@@ -129,6 +143,42 @@ _TASK_LIST_CSS = '''
 .cron-act-btn.danger:hover { background: #ef4444; color: #fff; }
 .cron-act-btn.warn:hover { background: #eab308; color: #fff; }
 
+.cron-sub { margin-top: 2px; font-size: 11.5px; color: var(--tx-t); white-space: nowrap; }
+.cron-countdown { display: inline-block; }
+.cron-last-success { color: #22c55e; }
+.cron-last-failed { color: #ef4444; }
+
+.cron-hist {
+    position: fixed; inset: 0; z-index: 9000; align-items: center; justify-content: center;
+    background: rgba(0,0,0,0.45); padding: 16px;
+}
+.cron-hist-box {
+    width: min(760px, 100%); max-height: 72vh; display: flex; flex-direction: column;
+    background: var(--bg-t); color: var(--tx-p); border: 1px solid var(--bd);
+    border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); overflow: hidden;
+}
+.cron-hist-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--bd); font-weight: 600; font-size: 14px;
+}
+.cron-hist-body { overflow: auto; }
+.cron-hist-body table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.cron-hist-body th {
+    text-align: left; padding: 8px 12px; color: var(--tx-s); font-weight: 600;
+    background: var(--bg-s); position: sticky; top: 0;
+}
+.cron-hist-body td { padding: 8px 12px; border-bottom: 1px solid var(--bd); vertical-align: top; }
+.cron-hist-ok { color: #22c55e; font-weight: 600; }
+.cron-hist-fail { color: #ef4444; font-weight: 600; }
+.cron-hist-detail summary { cursor: pointer; color: var(--accent); font-size: 12px; }
+.cron-hist-item {
+    margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--bg-s);
+    font-size: 12px; white-space: pre-wrap; word-break: break-all;
+}
+.cron-hist-err { color: #ef4444; }
+.cron-hist-out { color: var(--tx-s); }
+.cron-hist-empty { padding: 32px; text-align: center; color: var(--tx-t); }
+
 .cron-toast {
     position: fixed; bottom: 24px; right: 24px; padding: 12px 20px;
     border-radius: 8px; font-size: 13px; z-index: 9999;
@@ -152,10 +202,25 @@ var CronList = {
         this.connectWs();
         var self = this;
         this._timer = setInterval(function() { self._updateCountdowns(); }, 1000);
+        var tbody = document.getElementById('cron-task-tbody');
+        if (tbody) tbody.addEventListener('click', function(e) {
+            var b = e.target.closest ? e.target.closest('[data-hist]') : null;
+            if (b) CronHistory.open(b.getAttribute('data-hist'));
+        });
+        var hist = document.getElementById('cron-hist');
+        if (hist) {
+            hist.addEventListener('click', function(e) { if (e.target === hist) CronHistory.close(); });
+            document.getElementById('cron-hist-close').addEventListener('click', function() { CronHistory.close(); });
+            document.getElementById('cron-hist-clear').addEventListener('click', function() { CronHistory.clear(); });
+            this._escHandler = function(e) { if (e.key === 'Escape') CronHistory.close(); };
+            document.addEventListener('keydown', this._escHandler);
+        }
     },
 
     destroy: function() {
         if (this._timer) { clearInterval(this._timer); this._timer = null; }
+        if (this._refreshTimer) { clearTimeout(this._refreshTimer); this._refreshTimer = null; }
+        if (this._escHandler) { document.removeEventListener('keydown', this._escHandler); this._escHandler = null; }
         if (this.ws) { try { this.ws.close(); } catch(e) {} this.ws = null; }
     },
 
@@ -218,8 +283,8 @@ var CronList = {
             + '<td>' + statusBadge + '</td>'
             + '<td>' + label + '</td>'
             + '<td>' + actionLabel + '</td>'
-            + '<td class="cron-countdown" data-next-run="' + (t.next_run || 0) + '" data-status="' + t.status + '">' + nextRun + '</td>'
-            + '<td style="white-space:nowrap">' + runs + '</td>'
+            + '<td><span class="cron-countdown" data-next-run="' + (t.next_run || 0) + '" data-status="' + t.status + '">' + nextRun + '</span>' + this._nextAbs(t) + '</td>'
+            + '<td style="white-space:nowrap"><div>' + runs + '</div>' + this._lastResult(t) + '</td>'
             + '<td>' + source + '</td>'
             + '<td>' + actions + '</td>'
             + '</tr>';
@@ -229,6 +294,7 @@ var CronList = {
         var s = t.status;
         var id = t.id;
         var html = '<div class="cron-actions">';
+        html += '<button class="cron-act-btn" data-hist="' + id + '" title="执行记录">&#9776;</button>';
         if (s === 'pending') {
             html += '<button class="cron-act-btn warn" title="暂停" onclick="CronList.action(\\'' + id + '\\',\\'pause\\')">&#9208;</button>';
             html += '<button class="cron-act-btn" title="立即触发" onclick="CronList.action(\\'' + id + '\\',\\'trigger\\')">&#9889;</button>';
@@ -285,6 +351,11 @@ var CronList = {
         var evt = msg.event;
         if (!evt) return;
         if (evt === 'tasks_cleaned') { this.refresh(); return; }
+        if (evt === 'run_finished') {
+            if (CronHistory.isOpen()) CronHistory.load();
+            this.scheduleRefresh();
+            return;
+        }
         var found = false;
         for (var i = 0; i < this.tasks.length; i++) {
             if (this.tasks[i].id === (msg.data && msg.data.id)) {
@@ -323,6 +394,45 @@ var CronList = {
         return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
     },
 
+    scheduleRefresh: function() {
+        if (this._refreshTimer) return;
+        var self = this;
+        this._refreshTimer = setTimeout(function() { self._refreshTimer = null; self.refresh(); }, 1500);
+    },
+
+    _nextAbs: function(t) {
+        if (t.status !== 'pending' || !t.next_run) return '';
+        return '<div class="cron-sub">' + this._fmtTime(t.next_run) + '</div>';
+    },
+
+    _lastResult: function(t) {
+        var last = t.last_run_result;
+        if (!last) return '';
+        var ok = last.status !== 'failed';
+        var ts = last.finished_at || last.started_at;
+        var title = (ok ? '成功' : '失败') + ' · ' + this._fmtTime(ts) + ' · ' + (last.trigger === 'manual' ? '手动触发' : '按计划');
+        return '<div class="cron-sub ' + (ok ? 'cron-last-success' : 'cron-last-failed') + '" title="' + this._esc(title) + '">'
+            + (ok ? '&#10003;' : '&#10007;') + ' ' + this._relTime(ts) + '</div>';
+    },
+
+    _relTime: function(ts) {
+        if (!ts) return '-';
+        var diff = Date.now() / 1000 - ts;
+        if (diff < 5) return '刚刚';
+        if (diff < 60) return Math.floor(diff) + ' 秒前';
+        if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+        if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+        return Math.floor(diff / 86400) + ' 天前';
+    },
+
+    _fmtTime: function(ts) {
+        if (!ts) return '-';
+        var d = new Date(ts * 1000);
+        var p = function(n) { return (n < 10 ? '0' : '') + n; };
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+            + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    },
+
     _statusText: function(s) {
         return { pending: '待执行', paused: '已暂停', completed: '已完成', cancelled: '已取消' }[s] || s;
     },
@@ -349,6 +459,102 @@ var CronList = {
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (localStorage.getItem('__ep_tk__') || '') },
             body: JSON.stringify(body)
         }).then(function(r) { return r.json(); });
+    }
+};
+
+var CronHistory = {
+    taskId: null,
+    _loading: false,
+
+    isOpen: function() {
+        var el = document.getElementById('cron-hist');
+        return !!el && el.style.display !== 'none';
+    },
+
+    open: function(taskId) {
+        this.taskId = taskId || null;
+        var el = document.getElementById('cron-hist');
+        if (!el) return;
+        document.getElementById('cron-hist-title').textContent = this.taskId
+            ? '执行记录 · ' + this._taskLabel(this.taskId) : '执行记录（全部任务）';
+        el.style.display = 'flex';
+        this.load();
+    },
+
+    close: function() {
+        var el = document.getElementById('cron-hist');
+        if (el) el.style.display = 'none';
+    },
+
+    _taskLabel: function(id) {
+        for (var i = 0; i < CronList.tasks.length; i++) {
+            if (CronList.tasks[i].id === id) return CronList.tasks[i].label || id.substring(0, 8);
+        }
+        return id.substring(0, 8);
+    },
+
+    load: function() {
+        if (this._loading) return;
+        this._loading = true;
+        var url = '/Cron/api/runs?limit=100' + (this.taskId ? '&task_id=' + encodeURIComponent(this.taskId) : '');
+        var self = this;
+        CronList._fetch(url).then(function(data) {
+            self._loading = false;
+            self.render((data && data.runs) || []);
+        }).catch(function() {
+            self._loading = false;
+            self.render([]);
+        });
+    },
+
+    clear: function() {
+        var self = this;
+        CronList._post('/Cron/api/runs/clear', this.taskId ? { task_id: this.taskId } : {}).then(function(data) {
+            if (data && data.ok) { CronList.toast('已清空执行记录', 'success'); self.load(); CronList.refresh(); }
+            else CronList.toast((data && data.error) || '清空失败', 'error');
+        });
+    },
+
+    render: function(runs) {
+        var body = document.getElementById('cron-hist-body');
+        if (!body) return;
+        if (!runs.length) {
+            body.innerHTML = '<div class="cron-hist-empty">暂无执行记录</div>';
+            return;
+        }
+        var self = this;
+        var showTask = !this.taskId;
+        var head = '<tr>' + (showTask ? '<th>任务</th>' : '')
+            + '<th>时间</th><th>触发</th><th>耗时</th><th>结果</th><th>详情</th></tr>';
+        body.innerHTML = '<table>' + head + runs.map(function(r) { return self._renderRun(r, showTask); }).join('') + '</table>';
+    },
+
+    _renderRun: function(r, showTask) {
+        var esc = CronList._esc;
+        var ok = r.status !== 'failed';
+        var running = r.status === 'running';
+        var items = r.detail || [];
+        var detail = '';
+        if (items.length) {
+            detail = '<details class="cron-hist-detail"><summary>' + items.length + ' 项</summary>'
+                + items.map(function(it) {
+                    var bad = it.status === 'failed';
+                    return '<div class="cron-hist-item"><div>' + esc(it.handler || '-') + ' · '
+                        + (bad ? '<span class="cron-hist-err">失败</span>' : '成功') + '</div>'
+                        + (it.error ? '<div class="cron-hist-err">' + esc(it.error) + '</div>' : '')
+                        + (it.output ? '<div class="cron-hist-out">' + esc(it.output) + '</div>' : '')
+                        + '</div>';
+                }).join('') + '</details>';
+        }
+        var cost = running ? '-' : (r.duration_ms != null ? r.duration_ms + ' ms' : '-');
+        return '<tr>'
+            + (showTask ? '<td>' + esc(r.label || String(r.task_id || '').substring(0, 8)) + '</td>' : '')
+            + '<td style="white-space:nowrap">' + CronList._fmtTime(r.started_at) + '</td>'
+            + '<td>' + (r.trigger === 'manual' ? '手动' : '计划') + '</td>'
+            + '<td style="white-space:nowrap">' + cost + '</td>'
+            + '<td class="' + (running ? '' : ok ? 'cron-hist-ok' : 'cron-hist-fail') + '">' + (running ? '执行中' : ok ? '成功' : '失败') + '</td>'
+            + '<td>' + detail + '</td>'
+            + '</tr>';
     }
 };
 
@@ -760,6 +966,7 @@ class DashboardIntegration:
         self._core = core
         self._ws_clients: Set[WebSocket] = set()
         self._trigger_handler = None
+        self._run_listener = None
         self._registered = False
 
     # ==================== Lifecycle ====================
@@ -799,10 +1006,13 @@ class DashboardIntegration:
         r.register_http_route("Cron", "/api/tasks/action", self._api_task_action, methods=["POST"])
         r.register_http_route("Cron", "/api/tasks/cleanup", self._api_cleanup, methods=["POST"])
         r.register_http_route("Cron", "/api/platforms", self._api_platforms, methods=["GET"])
+        r.register_http_route("Cron", "/api/runs", self._api_runs, methods=["GET"])
+        r.register_http_route("Cron", "/api/runs/clear", self._api_runs_clear, methods=["POST"])
 
     def _unregister_routes(self):
         r = sdk.router
-        for path in ["/api/tasks", "/api/tasks/action", "/api/tasks/cleanup", "/api/platforms"]:
+        for path in ["/api/tasks", "/api/tasks/action", "/api/tasks/cleanup", "/api/platforms",
+                     "/api/runs", "/api/runs/clear"]:
             try:
                 r.unregister_http_route("Cron", path)
             except Exception:
@@ -906,10 +1116,19 @@ class DashboardIntegration:
         self._trigger_handler = _on_trigger
         self._core.on_trigger(_on_trigger)
 
+        async def _on_run(run):
+            await self._broadcast("run_finished", run)
+
+        self._run_listener = _on_run
+        self._core.on_run_finished(_on_run)
+
     def _unregister_trigger_handler(self):
         if self._trigger_handler:
             self._core.off_trigger(self._trigger_handler)
             self._trigger_handler = None
+        if self._run_listener:
+            self._core.off_run_finished(self._run_listener)
+            self._run_listener = None
 
     # ==================== API Handlers ====================
 
@@ -917,10 +1136,30 @@ class DashboardIntegration:
         status = request.query_params.get("status")
         task_type = request.query_params.get("type")
         tasks = self._core.list_tasks(status=status or None, task_type=task_type or None)
+        last_map = await self._core.last_run_map()
         now = time.time()
         for t in tasks:
             t["remaining"] = max(0, (t.get("next_run") or 0) - now)
+            t["last_run_result"] = last_map.get(t.get("id"))
         return JSONResponse({"tasks": tasks})
+
+    async def _api_runs(self, request: Request):
+        task_id = request.query_params.get("task_id") or None
+        try:
+            limit = max(1, min(int(request.query_params.get("limit") or 100), 500))
+        except ValueError:
+            limit = 100
+        return JSONResponse({"runs": await self._core.list_runs(task_id=task_id, limit=limit)})
+
+    async def _api_runs_clear(self, request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        task_id = body.get("task_id") or None
+        await self._core.clear_runs(task_id)
+        await self._broadcast("tasks_cleaned", {"count": 0})
+        return JSONResponse({"ok": True})
 
     async def _api_create_task(self, request: Request):
         try:

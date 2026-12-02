@@ -41,6 +41,7 @@ class Scheduler:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._handlers: List[TriggerHandler] = []
+        self._run_listeners: List[Callable[[dict], Awaitable[None]]] = []
         if not _HAS_ZONEINFO:
             self.logger.warning("zoneinfo 不可用，Cron 任务将使用系统本地时间")
 
@@ -56,10 +57,20 @@ class Scheduler:
     def unregister_handler(self, handler: TriggerHandler):
         self._handlers = [h for h in self._handlers if h is not handler]
 
+    def register_run_listener(self, listener: Callable[[dict], Awaitable[None]]):
+        """每次执行落记录后回调（参数为 run 记录）"""
+        if listener not in self._run_listeners:
+            self._run_listeners.append(listener)
+
+    def unregister_run_listener(self, listener: Callable[[dict], Awaitable[None]]):
+        self._run_listeners = [l for l in self._run_listeners if l is not listener]
+
     async def start(self):
         if self._running:
             return
         self._running = True
+        await self.store.mark_interrupted_runs()
+        await self.store.prune_runs()
         await self._recover_tasks()
         self._task = asyncio.create_task(self._poll_loop())
         self.logger.info("Scheduler started")
@@ -192,26 +203,47 @@ class Scheduler:
             if task.get("next_run", now + 1) > now:
                 continue
 
-            task_type = task.get("type")
-            task_id = task.get("id")
             trigger_time = time.time()
 
-            trigger_info = self._build_trigger_info(task, trigger_time)
+            await self._execute(task, "scheduled")
+            await self._after_run(task, task.get("type"), trigger_time)
 
-            await self._fire_handlers(trigger_info)
-
-            if task_type == "once":
-                await self.store.mark_completed(task_id)
-            elif task_type == "interval":
-                interval = task.get("interval_seconds", 0)
-                next_run = trigger_time + interval
+    async def _after_run(self, task: dict, task_type: Optional[str], base_time: float):
+        """执行后的任务推进：一次性→完成；间隔 / cron→重算下次时间"""
+        task_id = task.get("id")
+        if task_type == "once":
+            await self.store.mark_completed(task_id)
+        elif task_type == "interval":
+            await self.store.increment_run(task_id, next_run=base_time + task.get("interval_seconds", 0))
+        elif task_type == "cron":
+            next_run = self._calc_next_run(task, base_time)
+            if next_run is not None:
                 await self.store.increment_run(task_id, next_run=next_run)
-            elif task_type == "cron":
-                next_run = self._calc_next_run(task, trigger_time)
-                if next_run is not None:
-                    await self.store.increment_run(task_id, next_run=next_run)
-                else:
-                    await self.store.mark_completed(task_id)
+            else:
+                await self.store.mark_completed(task_id)
+
+    async def _execute(self, task: dict, trigger: str) -> dict:
+        """触发一次任务并落执行记录。
+
+        handler 可向 trigger_info["results"] 追加
+        {"handler": str, "status": "success"|"failed", "error"?: str, "output"?: str}
+        上报自身结果；任一 handler 上报失败或抛出异常，该次执行记为 failed。
+        """
+        trigger_info = self._build_trigger_info(task, time.time())
+        trigger_info["trigger"] = trigger
+        run_id = await self.store.start_run(task, trigger)
+        errors = await self._fire_handlers(trigger_info)
+        reports = list(trigger_info.get("results") or [])
+        for name, message in errors:
+            reports.append({"handler": name, "status": "failed", "error": message})
+        status = "failed" if any(r.get("status") == "failed" for r in reports) else "success"
+        run = await self.store.finish_run(run_id, status, reports)
+        for listener in list(self._run_listeners):
+            try:
+                await listener(run)
+            except Exception as e:
+                self.logger.debug(f"Run listener error: {e}")
+        return trigger_info
 
     def _build_trigger_info(self, task: dict, trigger_time: float) -> dict:
         return {
@@ -227,7 +259,9 @@ class Scheduler:
             "trigger_time": trigger_time,
         }
 
-    async def _fire_handlers(self, trigger_info: dict):
+    async def _fire_handlers(self, trigger_info: dict) -> list:
+        """依次调用全部 handler；返回 [(handler 名, 错误信息)]"""
+        errors = []
         for handler in self._handlers:
             try:
                 await handler(trigger_info)
@@ -237,6 +271,8 @@ class Scheduler:
                 handler_name = getattr(handler, "__name__", repr(handler))
                 self.logger.error(f"Handler '{handler_name}' error for task "
                                   f"{trigger_info.get('task_id')}: {e}")
+                errors.append((handler_name, str(e)))
+        return errors
 
     async def trigger_task_now(self, task_id: str) -> Optional[dict]:
         task = await self.store.get_task(task_id)
@@ -245,17 +281,6 @@ class Scheduler:
         if task.get("status") not in ("pending", "paused"):
             return None
 
-        trigger_info = self._build_trigger_info(task, time.time())
-        await self._fire_handlers(trigger_info)
-
-        task_type = task.get("type")
-        if task_type == "once":
-            await self.store.mark_completed(task_id)
-        else:
-            next_run = self._calc_next_run(task)
-            if next_run is not None:
-                await self.store.increment_run(task_id, next_run=next_run)
-            else:
-                await self.store.mark_completed(task_id)
-
+        trigger_info = await self._execute(task, "manual")
+        await self._after_run(task, task.get("type"), time.time())
         return trigger_info

@@ -9,6 +9,7 @@ ErisPulse 定时任务调度模块，为其他模块提供统一的定时任务 
 - **持久化**: 所有任务存储在 SQLite，重启后自动恢复
 - **错过策略**: 支持立即触发 / 跳过 / 重新调度
 - **任务管理**: 暂停、恢复、取消、手动触发、清理过期任务
+- **执行记录**: 每次触发落库（触发方式 / 耗时 / 成败 / 各 handler 上报的详情），面板可按任务或全局查看，保留 30 天
 
 ## 安装
 
@@ -111,10 +112,25 @@ async def my_handler(info):
     #     "created_at": 1712345678.0,
     #     "last_run": 1712345978.0,
     #     "trigger_time": 1712346000.0,  # 本次触发时间
+    #     "trigger": "scheduled",        # scheduled 按计划 / manual 手动触发
     # }
 ```
 
 支持注册多个 handler，全部都会被调用。单个 handler 异常不影响其他 handler。
+
+handler 可向 `info["results"]` 追加上报自身结果，调度器据此判定该次执行的成败并写入执行记录：
+
+```python
+info.setdefault("results", []).append({
+    "handler": "my_module",    # 可选，展示用
+    "status": "failed",        # success / failed
+    "error": "下单接口超时",    # 可选
+    "output": "...",           # 可选
+})
+```
+
+未上报且未抛出异常的 handler 不影响结果；任一 handler 抛出异常或上报失败，该次执行记为失败。
+内置动作（shell / python / http / message）会自动上报：非零退出码、超时、HTTP 错误、适配器不存在等均记为失败。
 
 #### `off_trigger(handler)` — 取消回调
 
@@ -155,6 +171,31 @@ sdk.Cron.delete_task(task_id)
 # 清理 7 天前的已完成/已取消任务
 sdk.Cron.cleanup()
 sdk.Cron.cleanup(max_age_seconds=86400 * 30)
+```
+
+### 执行记录
+
+```python
+# 最近的执行记录（新的在前）。纯异步接口，需在事件循环内 await
+runs = await sdk.Cron.list_runs()
+runs = await sdk.Cron.list_runs(task_id=task_id, limit=20)
+
+# 每个任务最近一次已结束的执行：{task_id: run}
+last = await sdk.Cron.last_run_map()
+
+# 清空执行记录（不传 task_id 为全部）
+await sdk.Cron.clear_runs()
+```
+
+订阅执行记录（每次任务执行落记录后回调）：
+
+```python
+@sdk.Cron.on_run_finished
+async def my_listener(run):
+    if run["status"] == "failed":
+        ...
+
+sdk.Cron.off_run_finished(my_listener)
 ```
 
 ### 错过策略 (missed_policy)
@@ -227,6 +268,19 @@ class OrderModule(BaseModule):
 | run_count | INTEGER | 已触发次数 |
 | max_runs | INTEGER | 最大次数，0=无限 |
 | missed_policy | TEXT | 错过策略 |
+
+执行记录存储在 `cron_runs` 表，保留 30 天，启动时自动清理；进程重启遗留的 `running` 记录会标记为失败：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| id | TEXT | 记录 ID |
+| task_id | TEXT | 任务 ID |
+| label / source | TEXT | 任务标签 / 创建者（冗余，任务删除后记录仍可读） |
+| trigger | TEXT | `scheduled` 按计划 / `manual` 手动触发 |
+| started_at / finished_at | REAL | 起止时间戳 |
+| duration_ms | INTEGER | 耗时 |
+| status | TEXT | `running` / `success` / `failed` |
+| detail | TEXT | JSON 数组：各 handler 上报的结果与错误 / 输出 |
 
 ## License
 
