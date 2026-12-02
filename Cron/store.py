@@ -77,8 +77,9 @@ class Store:
                           source: Optional[str] = None,
                           next_run: float,
                           max_runs: int = 0,
-                          missed_policy: str = "fire_immediately") -> str:
-        task_id = uuid.uuid4().hex
+                          missed_policy: str = "fire_immediately",
+                          task_id: Optional[str] = None) -> str:
+        task_id = str(task_id) if task_id else uuid.uuid4().hex
         now = time.time()
 
         if task_type not in VALID_TYPES:

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import time
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.request import Request as UrlRequest, urlopen
@@ -21,6 +22,8 @@ class Main(BaseModule):
         self.logger = sdk.logger.get_child("Cron")
         self._store: Optional[Store] = None
         self._scheduler: Optional[Scheduler] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks_mirror: Dict[str, dict] = {}
         self._dashboard: Optional[object] = None
         self._builtin_handler: Optional[TriggerHandler] = None
 
@@ -31,14 +34,46 @@ class Main(BaseModule):
             priority=100,
         )
 
+    @staticmethod
+    def get_meta():
+        try:
+            from ErisPulse.Core.Bases import ModuleMeta
+        except ImportError:
+            ModuleMeta = None
+        info = dict(
+            name="Cron",
+            description="定时任务调度：一次性 / 间隔 / Cron 表达式，支持 shell / python / http / message 触发动作",
+            version="1.1.0",
+            group="工具",
+            tags=["cron", "scheduler", "timer"],
+            services=[
+                {"name": "cron", "description": "创建 cron 表达式定时任务；callback_data 传 {'__cron_action': 'shell'|'python'|'http'|'message', ...} 可在触发时自动执行对应动作"},
+                {"name": "once", "description": "创建一次性定时任务（delay 秒数或 trigger_at 时间戳二选一）；callback_data 用法同 cron"},
+                {"name": "interval", "description": "创建固定间隔定时任务（interval_seconds 秒，可用 max_runs 限次）；callback_data 用法同 cron"},
+                {"name": "list_tasks", "description": "列出定时任务，可按 source / status / task_type 过滤"},
+                {"name": "get_task", "description": "按 id 查询单个定时任务详情"},
+                {"name": "cancel", "description": "取消待触发状态的定时任务"},
+                {"name": "pause", "description": "暂停定时任务"},
+                {"name": "resume", "description": "恢复已暂停的定时任务"},
+                {"name": "trigger_now", "description": "立即触发一次指定任务"},
+                {"name": "delete_task", "description": "删除定时任务记录"},
+                {"name": "cleanup", "description": "清理已完成任务记录，默认保留最近 7 天"},
+            ],
+        )
+        if ModuleMeta is None:
+            return info
+        return ModuleMeta(**info)
+
     def _ensure_initialized(self):
         if self._store is None or self._scheduler is None:
             raise RuntimeError("Cron module is not loaded yet")
 
     async def on_load(self, event):
+        self._loop = asyncio.get_running_loop()
         self._store = Store()
         await self._store.initialize()
         self._scheduler = Scheduler(self._store)
+        self._tasks_mirror = {t["id"]: t for t in await self._store.list_tasks()}
         await self._scheduler.start()
 
         self._register_builtin_actions()
@@ -62,13 +97,184 @@ class Main(BaseModule):
 
     # ==================== Public API ====================
 
-    async def once(self,
+    # ==================== 同步公共 API（兼容签名） ====================
+    # 内部实现是 async（_a 前缀，存储走异步驱动，事件循环内零同步阻塞）。
+    # 同步入口按调用上下文分派：
+    # - 事件循环内（模块 handler 等绝大多数场景）：操作转为同一循环内的后台
+    #   任务立即返回，不阻塞循环；返回值为受理结果——创建型同步预生成并返回
+    #   task_id，操作型返回 True（已受理），查询型返回会话内任务镜像（最终一致，
+    #   写操作即时更新；精确历史请看面板）。
+    # - 无事件循环的上下文（普通线程）：提交回主循环执行并等待真实结果。
+
+    def _dispatch(self, coro_factory, *, loop_result=None, mirror_patch: Optional[dict] = None,
+                  mirror_query=None):
+        loop = self._loop
+        if loop is None:
+            raise RuntimeError("Cron module is not loaded yet")
+        in_loop = True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            in_loop = False
+        coro = coro_factory()
+        if in_loop:
+            if mirror_patch:
+                self._apply_mirror(mirror_patch)
+            loop.create_task(coro)
+            if mirror_query is not None:
+                return mirror_query()
+            return loop_result
+# 无事件循环的调用线程：投回主循环执行并等待真实结果（阻塞的是调用线程本身）
+        async def _run():
+            result = await coro
+            if mirror_patch:
+                self._apply_mirror(mirror_patch)
+            return result
+
+        import concurrent.futures as _cf
+        fut = asyncio.run_coroutine_threadsafe(_run(), loop)
+        try:
+            return fut.result(timeout=30)
+        except _cf.TimeoutError:
+            fut.cancel()
+            raise RuntimeError("Cron sync call timed out after 30s")
+
+    def _apply_mirror(self, patch: dict) -> None:
+        for task_id, task in patch.items():
+            if task is None:
+                self._tasks_mirror.pop(task_id, None)
+            else:
+                self._tasks_mirror[task_id] = task
+
+    def once(self,
+             delay: Optional[float] = None,
+             trigger_at: Optional[float] = None,
+             callback_data: Any = None,
+             label: Optional[str] = None,
+             source: Optional[str] = None,
+             missed_policy: str = "fire_immediately") -> str:
+        if delay is None and trigger_at is None:
+            raise ValueError("Must specify either 'delay' or 'trigger_at'")
+        if delay is not None and trigger_at is not None:
+            raise ValueError("Specify either 'delay' or 'trigger_at', not both")
+        task_id = uuid.uuid4().hex
+        next_run = self._scheduler.calc_first_next_run("once", trigger_at=trigger_at, delay=delay)
+        trigger = trigger_at if trigger_at is not None else (time.time() + delay)
+        mirror = {
+            "id": task_id, "type": "once", "status": "pending", "source": source,
+            "label": label, "callback_data": callback_data, "next_run": next_run,
+            "trigger_at": trigger, "run_count": 0, "max_runs": 0,
+        }
+        return self._dispatch(
+            lambda: self._aonce(delay=delay, trigger_at=trigger_at, callback_data=callback_data,
+                                label=label, source=source, missed_policy=missed_policy,
+                                task_id=task_id),
+            loop_result=task_id, mirror_patch={task_id: mirror},
+        )
+
+    def interval(self,
+                 interval_seconds: float,
+                 callback_data: Any = None,
+                 delay: Optional[float] = None,
+                 max_runs: int = 0,
+                 label: Optional[str] = None,
+                 source: Optional[str] = None,
+                 missed_policy: str = "fire_immediately") -> str:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be > 0")
+        task_id = uuid.uuid4().hex
+        next_run = self._scheduler.calc_first_next_run("interval", interval_seconds=interval_seconds, delay=delay)
+        mirror = {
+            "id": task_id, "type": "interval", "status": "pending", "source": source,
+            "label": label, "callback_data": callback_data, "next_run": next_run,
+            "interval_seconds": interval_seconds, "run_count": 0, "max_runs": max_runs,
+        }
+        return self._dispatch(
+            lambda: self._ainterval(interval_seconds=interval_seconds, callback_data=callback_data,
+                                    delay=delay, max_runs=max_runs, label=label, source=source,
+                                    missed_policy=missed_policy, task_id=task_id),
+            loop_result=task_id, mirror_patch={task_id: mirror},
+        )
+
+    def cron(self,
+             expression: str,
+             callback_data: Any = None,
+             timezone: str = "Asia/Shanghai",
+             max_runs: int = 0,
+             label: Optional[str] = None,
+             source: Optional[str] = None,
+             missed_policy: str = "fire_immediately") -> str:
+        task_id = uuid.uuid4().hex
+        next_run = self._scheduler.calc_first_next_run("cron", cron_expr=expression, cron_timezone=timezone)
+        mirror = {
+            "id": task_id, "type": "cron", "status": "pending", "source": source,
+            "label": label, "callback_data": callback_data, "next_run": next_run,
+            "cron_expr": expression, "cron_timezone": timezone, "run_count": 0, "max_runs": max_runs,
+        }
+        return self._dispatch(
+            lambda: self._acron(expression=expression, callback_data=callback_data,
+                                timezone=timezone, max_runs=max_runs, label=label, source=source,
+                                missed_policy=missed_policy, task_id=task_id),
+            loop_result=task_id, mirror_patch={task_id: mirror},
+        )
+
+    def cancel(self, task_id: str) -> bool:
+        patch = dict(self._tasks_mirror.get(task_id) or {})
+        patch["status"] = "cancelled"
+        return self._dispatch(lambda: self._acancel(task_id),
+                              loop_result=True, mirror_patch={task_id: patch})
+
+    def pause(self, task_id: str) -> bool:
+        patch = dict(self._tasks_mirror.get(task_id) or {})
+        patch["status"] = "paused"
+        return self._dispatch(lambda: self._apause(task_id),
+                              loop_result=True, mirror_patch={task_id: patch})
+
+    def resume(self, task_id: str, *, reschedule: bool = False) -> bool:
+        patch = dict(self._tasks_mirror.get(task_id) or {})
+        patch["status"] = "pending"
+        return self._dispatch(lambda: self._aresume(task_id, reschedule=reschedule),
+                              loop_result=True, mirror_patch={task_id: patch})
+
+    def get_task(self, task_id: str) -> Optional[dict]:
+        found = self._tasks_mirror.get(task_id)
+        return self._dispatch(lambda: self._aget_task(task_id),
+                              mirror_query=lambda: (dict(found) if found else None))
+
+    def list_tasks(self,
+                   source: Optional[str] = None,
+                   status: Optional[str] = None,
+                   task_type: Optional[str] = None) -> List[dict]:
+        def _from_mirror():
+            rows = [dict(t) for t in self._tasks_mirror.values()]
+            if source is not None:
+                rows = [r for r in rows if r.get("source") == source]
+            if status is not None:
+                rows = [r for r in rows if r.get("status") == status]
+            if task_type is not None:
+                rows = [r for r in rows if r.get("type") == task_type]
+            return rows
+        return self._dispatch(lambda: self._alist_tasks(source=source, status=status, task_type=task_type),
+                              mirror_query=_from_mirror)
+
+    def trigger_now(self, task_id: str) -> Optional[dict]:
+        return self._dispatch(lambda: self._atrigger_now(task_id), loop_result=None)
+
+    def delete_task(self, task_id: str) -> bool:
+        return self._dispatch(lambda: self._adelete_task(task_id),
+                              loop_result=True, mirror_patch={task_id: None})
+
+    def cleanup(self, max_age_seconds: float = 86400 * 7) -> int:
+        return self._dispatch(lambda: self._acleanup(max_age_seconds=max_age_seconds), loop_result=0)
+
+    async def _aonce(self,
                    delay: Optional[float] = None,
                    trigger_at: Optional[float] = None,
                    callback_data: Any = None,
                    label: Optional[str] = None,
                    source: Optional[str] = None,
-                   missed_policy: str = "fire_immediately") -> str:
+                   missed_policy: str = "fire_immediately",
+                          task_id: Optional[str] = None) -> str:
         self._ensure_initialized()
 
         if delay is not None and trigger_at is not None:
@@ -90,16 +296,18 @@ class Main(BaseModule):
             source=source,
             next_run=next_run,
             missed_policy=missed_policy,
+            task_id=task_id,
         )
 
-    async def interval(self,
+    async def _ainterval(self,
                        interval_seconds: float,
                        callback_data: Any = None,
                        delay: Optional[float] = None,
                        max_runs: int = 0,
                        label: Optional[str] = None,
                        source: Optional[str] = None,
-                       missed_policy: str = "fire_immediately") -> str:
+                       missed_policy: str = "fire_immediately",
+                          task_id: Optional[str] = None) -> str:
         self._ensure_initialized()
 
         if interval_seconds <= 0:
@@ -120,16 +328,18 @@ class Main(BaseModule):
             next_run=next_run,
             max_runs=max_runs,
             missed_policy=missed_policy,
+            task_id=task_id,
         )
 
-    async def cron(self,
+    async def _acron(self,
                    expression: str,
                    callback_data: Any = None,
                    timezone: str = "Asia/Shanghai",
                    max_runs: int = 0,
                    label: Optional[str] = None,
                    source: Optional[str] = None,
-                   missed_policy: str = "fire_immediately") -> str:
+                   missed_policy: str = "fire_immediately",
+                          task_id: Optional[str] = None) -> str:
         self._ensure_initialized()
 
         next_run = self._scheduler.calc_first_next_run(
@@ -148,6 +358,7 @@ class Main(BaseModule):
             next_run=next_run,
             max_runs=max_runs,
             missed_policy=missed_policy,
+            task_id=task_id,
         )
 
     def on_trigger(self, handler: TriggerHandler) -> TriggerHandler:
@@ -159,7 +370,7 @@ class Main(BaseModule):
         self._ensure_initialized()
         self._scheduler.unregister_handler(handler)
 
-    async def cancel(self, task_id: str) -> bool:
+    async def _acancel(self, task_id: str) -> bool:
         self._ensure_initialized()
         task = await self._store.get_task(task_id)
         if task is None:
@@ -168,7 +379,7 @@ class Main(BaseModule):
             return False
         return await self._store.cancel_task(task_id)
 
-    async def pause(self, task_id: str) -> bool:
+    async def _apause(self, task_id: str) -> bool:
         self._ensure_initialized()
         task = await self._store.get_task(task_id)
         if task is None:
@@ -177,7 +388,7 @@ class Main(BaseModule):
             return False
         return await self._store.pause_task(task_id)
 
-    async def resume(self, task_id: str, *, reschedule: bool = False) -> bool:
+    async def _aresume(self, task_id: str, *, reschedule: bool = False) -> bool:
         self._ensure_initialized()
         task = await self._store.get_task(task_id)
         if task is None:
@@ -195,26 +406,26 @@ class Main(BaseModule):
 
         return await self._store.resume_task(task_id, next_run)
 
-    async def get_task(self, task_id: str) -> Optional[dict]:
+    async def _aget_task(self, task_id: str) -> Optional[dict]:
         self._ensure_initialized()
         return await self._store.get_task(task_id)
 
-    async def list_tasks(self,
+    async def _alist_tasks(self,
                          source: Optional[str] = None,
                          status: Optional[str] = None,
                          task_type: Optional[str] = None) -> List[dict]:
         self._ensure_initialized()
         return await self._store.list_tasks(source=source, status=status, task_type=task_type)
 
-    async def trigger_now(self, task_id: str) -> Optional[dict]:
+    async def _atrigger_now(self, task_id: str) -> Optional[dict]:
         self._ensure_initialized()
         return await self._scheduler.trigger_task_now(task_id)
 
-    async def delete_task(self, task_id: str) -> bool:
+    async def _adelete_task(self, task_id: str) -> bool:
         self._ensure_initialized()
         return await self._store.delete_task(task_id)
 
-    async def cleanup(self, max_age_seconds: float = 86400 * 7) -> int:
+    async def _acleanup(self, max_age_seconds: float = 86400 * 7) -> int:
         self._ensure_initialized()
         return await self._store.cleanup_completed(max_age_seconds)
 

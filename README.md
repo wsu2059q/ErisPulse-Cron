@@ -30,7 +30,7 @@ async def handle_trigger(info):
     print(f"任务触发: {info['task_id']}, 数据: {data}")
 
 # 2. 创建定时任务（异步接口，需在事件循环 / async 函数中调用）
-task_id = await sdk.Cron.once(
+task_id = sdk.Cron.once(
     delay=60,
     callback_data={"type": "reminder", "msg": "该喝水了"},
 )
@@ -45,7 +45,7 @@ task_id = await sdk.Cron.once(
 #### `once()` — 一次性定时
 
 ```python
-task_id = await sdk.Cron.once(
+task_id = sdk.Cron.once(
     delay=600,                                    # 延迟秒数
     # trigger_at=1712345678.0,                    # 或指定绝对时间戳（二选一）
     callback_data={"order_id": "123"},            # 回调时原样返回
@@ -59,7 +59,7 @@ task_id = await sdk.Cron.once(
 #### `interval()` — 间隔循环
 
 ```python
-task_id = await sdk.Cron.interval(
+task_id = sdk.Cron.interval(
     interval_seconds=300,                         # 间隔秒数
     callback_data={"monitor": "server-1"},
     delay=60,                                     # 首次延迟（可选，默认立即开始）
@@ -72,7 +72,7 @@ task_id = await sdk.Cron.interval(
 #### `cron()` — Cron 表达式
 
 ```python
-task_id = await sdk.Cron.cron(
+task_id = sdk.Cron.cron(
     expression="0 8 * * 1-5",                     # 标准 5 段 cron
     callback_data={"type": "daily_report"},
     timezone="Asia/Shanghai",                     # 时区
@@ -126,35 +126,35 @@ sdk.Cron.off_trigger(my_handler)
 
 ```python
 # 取消
-await sdk.Cron.cancel(task_id)
+sdk.Cron.cancel(task_id)
 
 # 暂停
-await sdk.Cron.pause(task_id)
+sdk.Cron.pause(task_id)
 
 # 恢复（继续按原计划执行）
-await sdk.Cron.resume(task_id)
+sdk.Cron.resume(task_id)
 
 # 恢复并重新计算下次触发时间
-await sdk.Cron.resume(task_id, reschedule=True)
+sdk.Cron.resume(task_id, reschedule=True)
 
 # 手动立即触发（不影响原计划）
-await sdk.Cron.trigger_now(task_id)
+sdk.Cron.trigger_now(task_id)
 
 # 查看单个任务
-task = await sdk.Cron.get_task(task_id)
+task = sdk.Cron.get_task(task_id)
 
 # 列出任务（支持过滤）
-tasks = await sdk.Cron.list_tasks()
-tasks = await sdk.Cron.list_tasks(source="MyModule")
-tasks = await sdk.Cron.list_tasks(status="pending")
-tasks = await sdk.Cron.list_tasks(task_type="cron")
+tasks = sdk.Cron.list_tasks()
+tasks = sdk.Cron.list_tasks(source="MyModule")
+tasks = sdk.Cron.list_tasks(status="pending")
+tasks = sdk.Cron.list_tasks(task_type="cron")
 
 # 删除任务记录
-await sdk.Cron.delete_task(task_id)
+sdk.Cron.delete_task(task_id)
 
 # 清理 7 天前的已完成/已取消任务
-await sdk.Cron.cleanup()
-await sdk.Cron.cleanup(max_age_seconds=86400 * 30)
+sdk.Cron.cleanup()
+sdk.Cron.cleanup(max_age_seconds=86400 * 30)
 ```
 
 ### 错过策略 (missed_policy)
@@ -188,7 +188,7 @@ class OrderModule(BaseModule):
 
     async def create_order(self, order_id):
         # 创建订单，30 分钟后检查是否支付
-        await sdk.Cron.once(
+        sdk.Cron.once(
             delay=1800,
             callback_data={"type": "order_timeout", "order_id": order_id},
             label=f"订单#{order_id}超时",
@@ -198,7 +198,7 @@ class OrderModule(BaseModule):
 
     async def start_daily_report(self):
         # 每天早 8 点生成报表
-        await sdk.Cron.cron(
+        sdk.Cron.cron(
             expression="0 8 * * *",
             callback_data={"type": "daily_summary"},
             timezone="Asia/Shanghai",
