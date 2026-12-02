@@ -60,7 +60,7 @@ class Scheduler:
         if self._running:
             return
         self._running = True
-        self._recover_tasks()
+        await self._recover_tasks()
         self._task = asyncio.create_task(self._poll_loop())
         self.logger.info("Scheduler started")
 
@@ -75,8 +75,8 @@ class Scheduler:
         self._task = None
         self.logger.info("Scheduler stopped")
 
-    def _recover_tasks(self):
-        tasks = self.store.get_all_active_tasks()
+    async def _recover_tasks(self):
+        tasks = await self.store.get_all_active_tasks()
         now = time.time()
         recovered = 0
 
@@ -90,19 +90,19 @@ class Scheduler:
                 if policy == "skip":
                     new_next = self._calc_next_run(task, now)
                     if new_next is not None:
-                        self.store.update_task(task["id"], next_run=new_next)
+                        await self.store.update_task(task["id"], next_run=new_next)
                     else:
-                        self.store.mark_completed(task["id"])
+                        await self.store.mark_completed(task["id"])
                     continue
                 elif policy == "reschedule":
                     new_next = self._calc_next_run(task, now)
                     if new_next is not None:
-                        self.store.update_task(task["id"], next_run=new_next)
+                        await self.store.update_task(task["id"], next_run=new_next)
                     else:
-                        self.store.mark_completed(task["id"])
+                        await self.store.mark_completed(task["id"])
                     continue
                 else:
-                    self.store.update_task(task["id"], next_run=now)
+                    await self.store.update_task(task["id"], next_run=now)
 
             recovered += 1
 
@@ -183,7 +183,7 @@ class Scheduler:
             pass
 
     async def _tick(self):
-        pending = self.store.get_pending_tasks()
+        pending = await self.store.get_pending_tasks()
         if not pending:
             return
 
@@ -201,17 +201,17 @@ class Scheduler:
             await self._fire_handlers(trigger_info)
 
             if task_type == "once":
-                self.store.mark_completed(task_id)
+                await self.store.mark_completed(task_id)
             elif task_type == "interval":
                 interval = task.get("interval_seconds", 0)
                 next_run = trigger_time + interval
-                self.store.increment_run(task_id, next_run=next_run)
+                await self.store.increment_run(task_id, next_run=next_run)
             elif task_type == "cron":
                 next_run = self._calc_next_run(task, trigger_time)
                 if next_run is not None:
-                    self.store.increment_run(task_id, next_run=next_run)
+                    await self.store.increment_run(task_id, next_run=next_run)
                 else:
-                    self.store.mark_completed(task_id)
+                    await self.store.mark_completed(task_id)
 
     def _build_trigger_info(self, task: dict, trigger_time: float) -> dict:
         return {
@@ -239,7 +239,7 @@ class Scheduler:
                                   f"{trigger_info.get('task_id')}: {e}")
 
     async def trigger_task_now(self, task_id: str) -> Optional[dict]:
-        task = self.store.get_task(task_id)
+        task = await self.store.get_task(task_id)
         if task is None:
             return None
         if task.get("status") not in ("pending", "paused"):
@@ -250,12 +250,12 @@ class Scheduler:
 
         task_type = task.get("type")
         if task_type == "once":
-            self.store.mark_completed(task_id)
+            await self.store.mark_completed(task_id)
         else:
             next_run = self._calc_next_run(task)
             if next_run is not None:
-                self.store.increment_run(task_id, next_run=next_run)
+                await self.store.increment_run(task_id, next_run=next_run)
             else:
-                self.store.mark_completed(task_id)
+                await self.store.mark_completed(task_id)
 
         return trigger_info

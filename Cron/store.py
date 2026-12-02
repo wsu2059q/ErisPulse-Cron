@@ -34,11 +34,8 @@ VALID_MISSED_POLICIES = {"fire_immediately", "skip", "reschedule"}
 
 
 class Store:
-    def __init__(self):
-        self._ensure_table()
-
-    def _ensure_table(self):
-        sdk.storage.CreateTable(TABLE_NAME, COLUMNS)
+    async def initialize(self):
+        await sdk.storage.aCreateTable(TABLE_NAME, COLUMNS)
 
     @staticmethod
     def _row_to_dict(row) -> Optional[dict]:
@@ -71,16 +68,16 @@ class Store:
                 results.append(list(row.values())[col_index])
         return results
 
-    def create_task(self, *, task_type: str, trigger_at: Optional[float] = None,
-                    interval_seconds: Optional[float] = None,
-                    cron_expr: Optional[str] = None,
-                    cron_timezone: str = "Asia/Shanghai",
-                    callback_data: Any = None,
-                    label: Optional[str] = None,
-                    source: Optional[str] = None,
-                    next_run: float,
-                    max_runs: int = 0,
-                    missed_policy: str = "fire_immediately") -> str:
+    async def create_task(self, *, task_type: str, trigger_at: Optional[float] = None,
+                          interval_seconds: Optional[float] = None,
+                          cron_expr: Optional[str] = None,
+                          cron_timezone: str = "Asia/Shanghai",
+                          callback_data: Any = None,
+                          label: Optional[str] = None,
+                          source: Optional[str] = None,
+                          next_run: float,
+                          max_runs: int = 0,
+                          missed_policy: str = "fire_immediately") -> str:
         task_id = uuid.uuid4().hex
         now = time.time()
 
@@ -108,16 +105,16 @@ class Store:
             "missed_policy": missed_policy,
         }
 
-        sdk.storage.Table(TABLE_NAME).Insert(row).Execute()
+        await sdk.storage.Table(TABLE_NAME).Insert(row).aExecute()
         return task_id
 
-    def get_task(self, task_id: str) -> Optional[dict]:
-        row = sdk.storage.Table(TABLE_NAME).Select("*").Where("id = ?", task_id).ExecuteOne()
+    async def get_task(self, task_id: str) -> Optional[dict]:
+        row = await sdk.storage.Table(TABLE_NAME).Select("*").Where("id = ?", task_id).aExecuteOne()
         return self._row_to_dict(row)
 
-    def list_tasks(self, source: Optional[str] = None,
-                   status: Optional[str] = None,
-                   task_type: Optional[str] = None) -> List[dict]:
+    async def list_tasks(self, source: Optional[str] = None,
+                         status: Optional[str] = None,
+                         task_type: Optional[str] = None) -> List[dict]:
         query = sdk.storage.Table(TABLE_NAME).Select("*")
         conditions = []
         params = []
@@ -136,27 +133,27 @@ class Store:
             where_clause = " AND ".join(conditions)
             query = query.Where(where_clause, *params)
 
-        rows = query.OrderBy("next_run").Execute()
+        rows = await query.OrderBy("next_run").aExecute()
         return self._rows_to_dicts(rows)
 
-    def get_pending_tasks(self) -> List[dict]:
+    async def get_pending_tasks(self) -> List[dict]:
         now = time.time()
-        rows = (sdk.storage.Table(TABLE_NAME)
+        rows = (await sdk.storage.Table(TABLE_NAME)
                 .Select("*")
                 .Where("status = ? AND next_run <= ?", "pending", now)
                 .OrderBy("next_run")
-                .Execute())
+                .aExecute())
         return self._rows_to_dicts(rows)
 
-    def get_all_active_tasks(self) -> List[dict]:
-        rows = (sdk.storage.Table(TABLE_NAME)
+    async def get_all_active_tasks(self) -> List[dict]:
+        rows = (await sdk.storage.Table(TABLE_NAME)
                 .Select("*")
                 .Where("status = ?", "pending")
                 .OrderBy("next_run")
-                .Execute())
+                .aExecute())
         return self._rows_to_dicts(rows)
 
-    def update_task(self, task_id: str, **fields) -> bool:
+    async def update_task(self, task_id: str, **fields) -> bool:
         if not fields:
             return False
         allowed = {"status", "next_run", "last_run", "run_count", "trigger_at",
@@ -172,15 +169,15 @@ class Store:
         if not updates:
             return False
 
-        sdk.storage.Table(TABLE_NAME).Update(updates).Where("id = ?", task_id).Execute()
+        await sdk.storage.Table(TABLE_NAME).Update(updates).Where("id = ?", task_id).aExecute()
         return True
 
-    def mark_completed(self, task_id: str):
+    async def mark_completed(self, task_id: str):
         now = time.time()
-        self.update_task(task_id, status="completed", last_run=now)
+        await self.update_task(task_id, status="completed", last_run=now)
 
-    def increment_run(self, task_id: str, next_run: Optional[float] = None):
-        task = self.get_task(task_id)
+    async def increment_run(self, task_id: str, next_run: Optional[float] = None):
+        task = await self.get_task(task_id)
         if task is None:
             return
         now = time.time()
@@ -196,30 +193,30 @@ class Store:
         if max_runs > 0 and new_count >= max_runs:
             updates["status"] = "completed"
 
-        self.update_task(task_id, **updates)
+        await self.update_task(task_id, **updates)
 
-    def delete_task(self, task_id: str) -> bool:
-        sdk.storage.Table(TABLE_NAME).Delete().Where("id = ?", task_id).Execute()
+    async def delete_task(self, task_id: str) -> bool:
+        await sdk.storage.Table(TABLE_NAME).Delete().Where("id = ?", task_id).aExecute()
         return True
 
-    def cancel_task(self, task_id: str) -> bool:
-        return self.update_task(task_id, status="cancelled")
+    async def cancel_task(self, task_id: str) -> bool:
+        return await self.update_task(task_id, status="cancelled")
 
-    def pause_task(self, task_id: str) -> bool:
-        return self.update_task(task_id, status="paused")
+    async def pause_task(self, task_id: str) -> bool:
+        return await self.update_task(task_id, status="paused")
 
-    def resume_task(self, task_id: str, next_run: float) -> bool:
-        return self.update_task(task_id, status="pending", next_run=next_run)
+    async def resume_task(self, task_id: str, next_run: float) -> bool:
+        return await self.update_task(task_id, status="pending", next_run=next_run)
 
-    def cleanup_completed(self, max_age_seconds: float = 86400 * 7) -> int:
+    async def cleanup_completed(self, max_age_seconds: float = 86400 * 7) -> int:
         cutoff = time.time() - max_age_seconds
-        rows = (sdk.storage.Table(TABLE_NAME)
+        rows = (await sdk.storage.Table(TABLE_NAME)
                 .Select("id")
                 .Where("status IN (?, ?) AND created_at < ?", "completed", "cancelled", cutoff)
-                .Execute())
+                .aExecute())
         ids = self._rows_to_single(rows, 0)
         count = 0
         for task_id in ids:
-            self.delete_task(task_id)
+            await self.delete_task(task_id)
             count += 1
         return count

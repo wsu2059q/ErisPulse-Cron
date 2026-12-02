@@ -38,7 +38,7 @@ async def main():
     async def cmd_once(event):
         args = event.get_command_args()
         seconds = float(args[0]) if args else 5
-        task_id = cron.once(
+        task_id = await cron.once(
             delay=seconds,
             callback_data={"test": "once", "created_by": event.get_user_id()},
             label=f"一次性({seconds}s)",
@@ -51,7 +51,7 @@ async def main():
         args = event.get_command_args()
         seconds = float(args[0]) if args else 5
         max_runs = int(args[1]) if len(args) > 1 else 3
-        task_id = cron.interval(
+        task_id = await cron.interval(
             interval_seconds=seconds,
             callback_data={"test": "interval", "interval": seconds},
             max_runs=max_runs,
@@ -64,7 +64,7 @@ async def main():
     async def cmd_cron(event):
         args = event.get_command_args()
         expr = args[0] if args else "*/1 * * * *"
-        task_id = cron.cron(
+        task_id = await cron.cron(
             expression=expr,
             callback_data={"test": "cron", "expr": expr},
             max_runs=3,
@@ -75,7 +75,7 @@ async def main():
 
     @command("cron.list", help="列出所有任务")
     async def cmd_list(event):
-        tasks = cron.list_tasks()
+        tasks = await cron.list_tasks()
         if not tasks:
             await event.reply("当前没有任务")
             return
@@ -102,14 +102,14 @@ async def main():
             await event.reply("用法: /cron.cancel <task_id(前8位即可)>")
             return
         target = args[0]
-        tasks = cron.list_tasks()
+        tasks = await cron.list_tasks()
         matched = [t for t in tasks if t["id"].startswith(target)]
         if not matched:
             await event.reply(f"未找到任务: {target}")
             return
         results = []
         for t in matched:
-            ok = cron.cancel(t["id"])
+            ok = await cron.cancel(t["id"])
             results.append(f"{'✅' if ok else '❌'} {t['id'][:8]}")
         await event.reply("\n".join(results))
 
@@ -120,14 +120,14 @@ async def main():
             await event.reply("用法: /cron.pause <task_id(前8位即可)>")
             return
         target = args[0]
-        tasks = cron.list_tasks()
+        tasks = await cron.list_tasks()
         matched = [t for t in tasks if t["id"].startswith(target)]
         if not matched:
             await event.reply(f"未找到任务: {target}")
             return
         results = []
         for t in matched:
-            ok = cron.pause(t["id"])
+            ok = await cron.pause(t["id"])
             results.append(f"{'⏸️' if ok else '❌'} {t['id'][:8]}")
         await event.reply("\n".join(results))
 
@@ -138,14 +138,14 @@ async def main():
             await event.reply("用法: /cron.resume <task_id(前8位即可)>")
             return
         target = args[0]
-        tasks = cron.list_tasks(status="paused")
+        tasks = await cron.list_tasks(status="paused")
         matched = [t for t in tasks if t["id"].startswith(target)]
         if not matched:
             await event.reply(f"未找到暂停的任务: {target}")
             return
         results = []
         for t in matched:
-            ok = cron.resume(t["id"])
+            ok = await cron.resume(t["id"])
             results.append(f"{'▶️' if ok else '❌'} {t['id'][:8]}")
         await event.reply("\n".join(results))
 
@@ -156,7 +156,7 @@ async def main():
             await event.reply("用法: /cron.fire <task_id(前8位即可)>")
             return
         target = args[0]
-        tasks = cron.list_tasks()
+        tasks = await cron.list_tasks()
         matched = [t for t in tasks if t["id"].startswith(target) and t["status"] in ("pending", "paused")]
         if not matched:
             await event.reply(f"未找到可触发的任务: {target}")
@@ -177,7 +177,7 @@ async def main():
 
     @command("cron.clean", help="清理已完成/已取消的任务")
     async def cmd_clean(event):
-        count = cron.cleanup()
+        count = await cron.cleanup()
         await event.reply(f"已清理 {count} 条过期记录")
 
     @command("cron.runall", help="一键运行所有自动化测试")
@@ -187,7 +187,7 @@ async def main():
 
         # Test 1: once
         try:
-            tid = cron.once(
+            tid = await cron.once(
                 delay=3,
                 callback_data={"auto_test": 1, "name": "once_3s"},
                 label="自动测试-once",
@@ -199,7 +199,7 @@ async def main():
 
         # Test 2: once with trigger_at
         try:
-            tid = cron.once(
+            tid = await cron.once(
                 trigger_at=time.time() + 5,
                 callback_data={"auto_test": 2, "name": "once_trigger_at"},
                 label="自动测试-once(trigger_at)",
@@ -211,7 +211,7 @@ async def main():
 
         # Test 3: interval
         try:
-            tid = cron.interval(
+            tid = await cron.interval(
                 interval_seconds=4,
                 callback_data={"auto_test": 3, "name": "interval_4s"},
                 max_runs=2,
@@ -224,7 +224,7 @@ async def main():
 
         # Test 4: interval with delay
         try:
-            tid = cron.interval(
+            tid = await cron.interval(
                 interval_seconds=6,
                 delay=2,
                 callback_data={"auto_test": 4, "name": "interval_delay"},
@@ -238,7 +238,7 @@ async def main():
 
         # Test 5: cron expression
         try:
-            tid = cron.cron(
+            tid = await cron.cron(
                 expression="*/1 * * * *",
                 callback_data={"auto_test": 5, "name": "cron_every_min"},
                 max_runs=1,
@@ -251,29 +251,29 @@ async def main():
 
         # Test 6: get_task + pause + resume + cancel
         try:
-            tid = cron.interval(
+            tid = await cron.interval(
                 interval_seconds=999,
                 callback_data={"auto_test": 6},
                 label="自动测试-lifecycle",
                 source="AutoTest",
             )
-            task = cron.get_task(tid)
+            task = await cron.get_task(tid)
             assert task is not None, "get_task returned None"
             assert task["status"] == "pending"
 
-            ok = cron.pause(tid)
+            ok = await cron.pause(tid)
             assert ok, "pause failed"
-            task = cron.get_task(tid)
+            task = await cron.get_task(tid)
             assert task["status"] == "paused"
 
-            ok = cron.resume(tid)
+            ok = await cron.resume(tid)
             assert ok, "resume failed"
-            task = cron.get_task(tid)
+            task = await cron.get_task(tid)
             assert task["status"] == "pending"
 
-            ok = cron.cancel(tid)
+            ok = await cron.cancel(tid)
             assert ok, "cancel failed"
-            task = cron.get_task(tid)
+            task = await cron.get_task(tid)
             assert task["status"] == "cancelled"
 
             results.append(f"[6/7] lifecycle(pause/resume/cancel)")
@@ -284,10 +284,10 @@ async def main():
 
         # Test 7: list_tasks filter
         try:
-            all_tasks = cron.list_tasks()
-            auto_tasks = cron.list_tasks(source="AutoTest")
-            pending = cron.list_tasks(status="pending")
-            cancelled = cron.list_tasks(status="cancelled")
+            all_tasks = await cron.list_tasks()
+            auto_tasks = await cron.list_tasks(source="AutoTest")
+            pending = await cron.list_tasks(status="pending")
+            cancelled = await cron.list_tasks(status="cancelled")
             results.append(
                 f"[7/7] list_tasks "
                 f"total={len(all_tasks)} auto={len(auto_tasks)} "

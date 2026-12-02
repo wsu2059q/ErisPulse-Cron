@@ -37,6 +37,7 @@ class Main(BaseModule):
 
     async def on_load(self, event):
         self._store = Store()
+        await self._store.initialize()
         self._scheduler = Scheduler(self._store)
         await self._scheduler.start()
 
@@ -61,13 +62,13 @@ class Main(BaseModule):
 
     # ==================== Public API ====================
 
-    def once(self,
-             delay: Optional[float] = None,
-             trigger_at: Optional[float] = None,
-             callback_data: Any = None,
-             label: Optional[str] = None,
-             source: Optional[str] = None,
-             missed_policy: str = "fire_immediately") -> str:
+    async def once(self,
+                   delay: Optional[float] = None,
+                   trigger_at: Optional[float] = None,
+                   callback_data: Any = None,
+                   label: Optional[str] = None,
+                   source: Optional[str] = None,
+                   missed_policy: str = "fire_immediately") -> str:
         self._ensure_initialized()
 
         if delay is not None and trigger_at is not None:
@@ -81,7 +82,7 @@ class Main(BaseModule):
 
         actual_trigger_at = trigger_at if trigger_at is not None else (time.time() + delay)
 
-        return self._store.create_task(
+        return await self._store.create_task(
             task_type="once",
             trigger_at=actual_trigger_at,
             callback_data=callback_data,
@@ -91,14 +92,14 @@ class Main(BaseModule):
             missed_policy=missed_policy,
         )
 
-    def interval(self,
-                 interval_seconds: float,
-                 callback_data: Any = None,
-                 delay: Optional[float] = None,
-                 max_runs: int = 0,
-                 label: Optional[str] = None,
-                 source: Optional[str] = None,
-                 missed_policy: str = "fire_immediately") -> str:
+    async def interval(self,
+                       interval_seconds: float,
+                       callback_data: Any = None,
+                       delay: Optional[float] = None,
+                       max_runs: int = 0,
+                       label: Optional[str] = None,
+                       source: Optional[str] = None,
+                       missed_policy: str = "fire_immediately") -> str:
         self._ensure_initialized()
 
         if interval_seconds <= 0:
@@ -110,7 +111,7 @@ class Main(BaseModule):
             delay=delay,
         )
 
-        return self._store.create_task(
+        return await self._store.create_task(
             task_type="interval",
             interval_seconds=interval_seconds,
             callback_data=callback_data,
@@ -121,14 +122,14 @@ class Main(BaseModule):
             missed_policy=missed_policy,
         )
 
-    def cron(self,
-             expression: str,
-             callback_data: Any = None,
-             timezone: str = "Asia/Shanghai",
-             max_runs: int = 0,
-             label: Optional[str] = None,
-             source: Optional[str] = None,
-             missed_policy: str = "fire_immediately") -> str:
+    async def cron(self,
+                   expression: str,
+                   callback_data: Any = None,
+                   timezone: str = "Asia/Shanghai",
+                   max_runs: int = 0,
+                   label: Optional[str] = None,
+                   source: Optional[str] = None,
+                   missed_policy: str = "fire_immediately") -> str:
         self._ensure_initialized()
 
         next_run = self._scheduler.calc_first_next_run(
@@ -137,7 +138,7 @@ class Main(BaseModule):
             cron_timezone=timezone,
         )
 
-        return self._store.create_task(
+        return await self._store.create_task(
             task_type="cron",
             cron_expr=expression,
             cron_timezone=timezone,
@@ -158,27 +159,27 @@ class Main(BaseModule):
         self._ensure_initialized()
         self._scheduler.unregister_handler(handler)
 
-    def cancel(self, task_id: str) -> bool:
+    async def cancel(self, task_id: str) -> bool:
         self._ensure_initialized()
-        task = self._store.get_task(task_id)
+        task = await self._store.get_task(task_id)
         if task is None:
             return False
         if task.get("status") not in ("pending", "paused"):
             return False
-        return self._store.cancel_task(task_id)
+        return await self._store.cancel_task(task_id)
 
-    def pause(self, task_id: str) -> bool:
+    async def pause(self, task_id: str) -> bool:
         self._ensure_initialized()
-        task = self._store.get_task(task_id)
+        task = await self._store.get_task(task_id)
         if task is None:
             return False
         if task.get("status") != "pending":
             return False
-        return self._store.pause_task(task_id)
+        return await self._store.pause_task(task_id)
 
-    def resume(self, task_id: str, *, reschedule: bool = False) -> bool:
+    async def resume(self, task_id: str, *, reschedule: bool = False) -> bool:
         self._ensure_initialized()
-        task = self._store.get_task(task_id)
+        task = await self._store.get_task(task_id)
         if task is None:
             return False
         if task.get("status") != "paused":
@@ -192,30 +193,30 @@ class Main(BaseModule):
         else:
             next_run = task.get("next_run", time.time())
 
-        return self._store.resume_task(task_id, next_run)
+        return await self._store.resume_task(task_id, next_run)
 
-    def get_task(self, task_id: str) -> Optional[dict]:
+    async def get_task(self, task_id: str) -> Optional[dict]:
         self._ensure_initialized()
-        return self._store.get_task(task_id)
+        return await self._store.get_task(task_id)
 
-    def list_tasks(self,
-                   source: Optional[str] = None,
-                   status: Optional[str] = None,
-                   task_type: Optional[str] = None) -> List[dict]:
+    async def list_tasks(self,
+                         source: Optional[str] = None,
+                         status: Optional[str] = None,
+                         task_type: Optional[str] = None) -> List[dict]:
         self._ensure_initialized()
-        return self._store.list_tasks(source=source, status=status, task_type=task_type)
+        return await self._store.list_tasks(source=source, status=status, task_type=task_type)
 
     async def trigger_now(self, task_id: str) -> Optional[dict]:
         self._ensure_initialized()
         return await self._scheduler.trigger_task_now(task_id)
 
-    def delete_task(self, task_id: str) -> bool:
+    async def delete_task(self, task_id: str) -> bool:
         self._ensure_initialized()
-        return self._store.delete_task(task_id)
+        return await self._store.delete_task(task_id)
 
-    def cleanup(self, max_age_seconds: float = 86400 * 7) -> int:
+    async def cleanup(self, max_age_seconds: float = 86400 * 7) -> int:
         self._ensure_initialized()
-        return self._store.cleanup_completed(max_age_seconds)
+        return await self._store.cleanup_completed(max_age_seconds)
 
     # ==================== Built-in Actions ====================
 

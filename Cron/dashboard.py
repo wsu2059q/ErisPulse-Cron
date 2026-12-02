@@ -916,7 +916,7 @@ class DashboardIntegration:
     async def _api_list_tasks(self, request: Request):
         status = request.query_params.get("status")
         task_type = request.query_params.get("type")
-        tasks = self._core.list_tasks(status=status or None, task_type=task_type or None)
+        tasks = await self._core.list_tasks(status=status or None, task_type=task_type or None)
         now = time.time()
         for t in tasks:
             t["remaining"] = max(0, (t.get("next_run") or 0) - now)
@@ -933,14 +933,14 @@ class DashboardIntegration:
             return JSONResponse({"error": "Invalid or missing 'type' (once/interval/cron)"}, status_code=400)
 
         try:
-            task_id = self._create_task_from_body(body)
-            task = self._core.get_task(task_id)
+            task_id = await self._create_task_from_body(body)
+            task = await self._core.get_task(task_id)
             await self._broadcast("task_created", task)
             return JSONResponse({"ok": True, "task_id": task_id, "task": task})
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=400)
 
-    def _create_task_from_body(self, body: dict) -> str:
+    async def _create_task_from_body(self, body: dict) -> str:
         task_type = body["type"]
         label = body.get("label") or None
         source = body.get("source", "Dashboard") or "Dashboard"
@@ -950,7 +950,7 @@ class DashboardIntegration:
         if task_type == "once":
             delay = body.get("delay")
             trigger_at = body.get("trigger_at")
-            return self._core.once(
+            return await self._core.once(
                 delay=float(delay) if delay is not None else None,
                 trigger_at=float(trigger_at) if trigger_at is not None else None,
                 callback_data=callback_data,
@@ -959,7 +959,7 @@ class DashboardIntegration:
                 missed_policy=missed_policy,
             )
         elif task_type == "interval":
-            return self._core.interval(
+            return await self._core.interval(
                 interval_seconds=float(body["interval_seconds"]),
                 callback_data=callback_data,
                 delay=float(body["delay"]) if body.get("delay") else None,
@@ -969,7 +969,7 @@ class DashboardIntegration:
                 missed_policy=missed_policy,
             )
         elif task_type == "cron":
-            return self._core.cron(
+            return await self._core.cron(
                 expression=body["expression"],
                 callback_data=callback_data,
                 timezone=body.get("timezone", "Asia/Shanghai"),
@@ -990,31 +990,31 @@ class DashboardIntegration:
         if not task_id or not action:
             return JSONResponse({"error": "Missing task_id or action"}, status_code=400)
 
-        task = self._core.get_task(task_id)
+        task = await self._core.get_task(task_id)
         if task is None:
             return JSONResponse({"error": "Task not found"}, status_code=404)
 
         try:
             if action == "pause":
-                ok = self._core.pause(task_id)
+                ok = await self._core.pause(task_id)
             elif action == "resume":
-                ok = self._core.resume(task_id)
+                ok = await self._core.resume(task_id)
             elif action == "cancel":
-                ok = self._core.cancel(task_id)
+                ok = await self._core.cancel(task_id)
             elif action == "trigger":
                 result = await self._core.trigger_now(task_id)
                 if result is None:
                     return JSONResponse({"error": "Trigger failed"}, status_code=400)
                 return JSONResponse({"ok": True, "trigger_info": result})
             elif action == "delete":
-                ok = self._core.delete_task(task_id)
+                ok = await self._core.delete_task(task_id)
                 if ok:
                     await self._broadcast("task_deleted", {"task_id": task_id})
                 return JSONResponse({"ok": ok})
             else:
                 return JSONResponse({"error": f"Unknown action: {action}"}, status_code=400)
 
-            updated_task = self._core.get_task(task_id)
+            updated_task = await self._core.get_task(task_id)
             event_map = {
                 "pause": "task_paused",
                 "resume": "task_resumed",
@@ -1026,7 +1026,7 @@ class DashboardIntegration:
             return JSONResponse({"error": str(e)}, status_code=500)
 
     async def _api_cleanup(self, request: Request):
-        count = self._core.cleanup()
+        count = await self._core.cleanup()
         await self._broadcast("tasks_cleaned", {"count": count})
         return JSONResponse({"ok": True, "cleaned": count})
 
