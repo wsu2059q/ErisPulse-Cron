@@ -264,7 +264,7 @@ class Store:
         query = sdk.storage.Table(RUNS_TABLE_NAME).Select("*")
         if task_id:
             query = query.Where("task_id = ?", task_id)
-        rows = await query.OrderBy("started_at DESC").Limit(limit).aExecute()
+        rows = await query.OrderBy("started_at", desc=True).Limit(limit).aExecute()
         return [r for r in (self._run_row_to_dict(x) for x in rows) if r is not None]
 
     async def last_run_map(self, limit: int = 300) -> Dict[str, dict]:
