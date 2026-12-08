@@ -43,7 +43,7 @@ class Main(BaseModule):
         info = dict(
             name="Cron",
             description="定时任务调度：一次性 / 间隔 / Cron 表达式，支持 shell / python / http / message 触发动作",
-            version="2.1.0",
+            version="2.1.1",
             group="工具",
             tags=["cron", "scheduler", "timer"],
             services=[
