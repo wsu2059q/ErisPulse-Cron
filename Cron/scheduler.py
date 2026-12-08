@@ -98,6 +98,16 @@ class Scheduler:
             if next_run <= now:
                 policy = task.get("missed_policy", "fire_immediately")
 
+                if task_type in ("interval", "cron"):
+# 周期任务错过不补跑：补跑等于每次重载/重启都立刻触发一轮，
+# 下游（AI 汇报等）会被同一任务反复唤起；这里直接按当前时间顺延
+                    new_next = self._calc_next_run(task, now)
+                    if new_next is not None:
+                        await self.store.update_task(task["id"], next_run=new_next)
+                    else:
+                        await self.store.mark_completed(task["id"])
+                    continue
+
                 if policy == "skip":
                     new_next = self._calc_next_run(task, now)
                     if new_next is not None:
