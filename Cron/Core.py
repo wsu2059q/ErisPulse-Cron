@@ -44,7 +44,7 @@ class Main(BaseModule):
             min_sdk_version="2.10.0",
             name="Cron",
             description="定时任务调度：一次性 / 间隔 / Cron 表达式，支持 shell / python / http / message 触发动作",
-            version="2.1.1",
+            version="2.1.2",
             group="工具",
             tags=["cron", "scheduler", "timer"],
             services=[
